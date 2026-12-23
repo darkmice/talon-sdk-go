@@ -3,9 +3,9 @@ package goframe
 import (
 	"context"
 	"os"
-	"strings"
 	"testing"
 
+	talon "github.com/darkmice/talon-sdk-go"
 	"github.com/gogf/gf/v2/database/gdb"
 )
 
@@ -25,16 +25,24 @@ func TestGoFrameSQLConstraintRelease(t *testing.T) {
 			t.Fatalf("%s: %v", s, e)
 		}
 	}
-	reject := func(s string, p ...interface{}) {
+	rejectCode := func(wantCode talon.ErrorCode, wantNative, s string, p ...interface{}) {
 		t.Helper()
 		_, e := db.Exec(ctx, s, p...)
-		if e == nil || !strings.Contains(e.Error(), "UNIQUE") {
-			t.Fatalf("expected UNIQUE rejection %s: %v", s, e)
+		if e == nil || talon.ErrorCodeOf(e) != wantCode || talon.NativeCodeOf(e) != wantNative {
+			t.Fatalf("expected (%q,%q) for %s: got (%q,%q) err=%v", wantCode, wantNative, s, talon.ErrorCodeOf(e), talon.NativeCodeOf(e), e)
 		}
 	}
-	exec("CREATE TABLE release_gf (id INT PRIMARY KEY, checked_at INT, constraint_id TEXT, UNIQUE(checked_at,constraint_id))")
+	reject := func(s string, p ...interface{}) {
+		t.Helper()
+		rejectCode(talon.CodeNativeUniqueViolation, "unique_violation", s, p...)
+	}
+	exec("CREATE TABLE release_gf (id INT PRIMARY KEY, checked_at INT NOT NULL CHECK (checked_at > 0), constraint_id TEXT, UNIQUE(checked_at,constraint_id))")
 	exec("INSERT INTO release_gf VALUES (?,?,?)", 1, 11, "scope")
 	reject("INSERT INTO release_gf VALUES (?,?,?)", 2, 11, "scope")
+	rejectCode(talon.CodeNativeNotNullViolation, "not_null_violation", "INSERT INTO release_gf VALUES (?,?,?)", 2, nil, "nn")
+	rejectCode(talon.CodeNativeCheckViolation, "check_violation", "INSERT INTO release_gf VALUES (?,?,?)", 2, -5, "chk")
+	exec("CREATE TABLE release_gf_child (id INT PRIMARY KEY, parent_id INT REFERENCES release_gf(id))")
+	rejectCode(talon.CodeNativeForeignKeyViolation, "foreign_key_violation", "INSERT INTO release_gf_child VALUES (?,?)", 1, 999)
 	exec("INSERT INTO release_gf VALUES (2,22,'other')")
 	reject("UPDATE release_gf SET checked_at=?,constraint_id=? WHERE id=?", 11, "scope", 2)
 	reject("INSERT INTO release_gf VALUES (3,33,'third'),(4,33,'third')")

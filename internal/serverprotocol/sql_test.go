@@ -357,6 +357,38 @@ func TestServerSQLMapsDecimalDomainFailure(t *testing.T) {
 	}
 }
 
+func TestServerSQLMapsConstraintViolations(t *testing.T) {
+	cases := []struct {
+		nativeCode string
+		wantCode   ErrorCode
+		message    string
+	}{
+		{"unique_violation", CodeNativeUniqueViolation, "UNIQUE constraint failed: users.email"},
+		{"foreign_key_violation", CodeNativeForeignKeyViolation, "FOREIGN KEY constraint failed"},
+		{"not_null_violation", CodeNativeNotNullViolation, "NOT NULL constraint failed: users.name"},
+		{"check_violation", CodeNativeCheckViolation, "CHECK constraint failed: age > 0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.nativeCode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":false,"error":"` + tc.message + `","code":"` + tc.nativeCode + `"}`))
+			}))
+			defer server.Close()
+
+			client := newAttestedServerClient(t, server.URL)
+			request, err := NewQueryRequest("INSERT INTO users VALUES (1)")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.Query(context.Background(), request)
+			if ErrorCodeOf(err) != tc.wantCode || NativeCodeOf(err) != tc.nativeCode {
+				t.Fatalf("constraint error = %v, code = %q, native = %q", err, ErrorCodeOf(err), NativeCodeOf(err))
+			}
+		})
+	}
+}
+
 func TestServerSQLQueryFailsClosedWithoutAttestation(t *testing.T) {
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

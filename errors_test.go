@@ -33,6 +33,11 @@ func TestNativeErrorCodesAreValidatedAndClosed(t *testing.T) {
 		"storage_error":          CodeNativeStorage,
 		"unsupported_action":     CodeNativeUnsupportedAction,
 		"not_configured":         CodeNativeNotConfigured,
+		"decimal_out_of_range":   CodeNativeDecimalOutOfRange,
+		"unique_violation":       CodeNativeUniqueViolation,
+		"foreign_key_violation":  CodeNativeForeignKeyViolation,
+		"not_null_violation":     CodeNativeNotNullViolation,
+		"check_violation":        CodeNativeCheckViolation,
 	}
 	for nativeCode, expected := range stableNativeCodes {
 		err := newNativeError("conditional get", "definitive native error", nativeCode)

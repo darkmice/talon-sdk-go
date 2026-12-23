@@ -49,8 +49,12 @@ const (
 	CodeNativeCorruptState       = serverapi.CodeNativeCorruptState
 	CodeNativeStorage            = serverapi.CodeNativeStorage
 	CodeNativeUnsupportedAction  = serverapi.CodeNativeUnsupportedAction
-	CodeNativeNotConfigured      = serverapi.CodeNativeNotConfigured
-	CodeNativeDecimalOutOfRange  = serverapi.CodeNativeDecimalOutOfRange
+	CodeNativeNotConfigured       = serverapi.CodeNativeNotConfigured
+	CodeNativeDecimalOutOfRange   = serverapi.CodeNativeDecimalOutOfRange
+	CodeNativeUniqueViolation     = serverapi.CodeNativeUniqueViolation
+	CodeNativeForeignKeyViolation = serverapi.CodeNativeForeignKeyViolation
+	CodeNativeNotNullViolation    = serverapi.CodeNativeNotNullViolation
+	CodeNativeCheckViolation      = serverapi.CodeNativeCheckViolation
 )
 
 // TalonError is the public machine-readable error envelope.
@@ -127,6 +131,14 @@ func newNativeError(operation, message, nativeCode string) error {
 		code = CodeNativeNotConfigured
 	case "decimal_out_of_range":
 		code = CodeNativeDecimalOutOfRange
+	case "unique_violation":
+		code = CodeNativeUniqueViolation
+	case "foreign_key_violation":
+		code = CodeNativeForeignKeyViolation
+	case "not_null_violation":
+		code = CodeNativeNotNullViolation
+	case "check_violation":
+		code = CodeNativeCheckViolation
 	}
 	return &TalonError{Code: code, NativeCode: nativeCode, Operation: operation, Message: message}
 }

@@ -41,8 +41,12 @@ const (
 	CodeNativeCorruptState       = protocol.CodeNativeCorruptState
 	CodeNativeStorage            = protocol.CodeNativeStorage
 	CodeNativeUnsupportedAction  = protocol.CodeNativeUnsupportedAction
-	CodeNativeNotConfigured      = protocol.CodeNativeNotConfigured
-	CodeNativeDecimalOutOfRange  = protocol.CodeNativeDecimalOutOfRange
+	CodeNativeNotConfigured       = protocol.CodeNativeNotConfigured
+	CodeNativeDecimalOutOfRange   = protocol.CodeNativeDecimalOutOfRange
+	CodeNativeUniqueViolation     = protocol.CodeNativeUniqueViolation
+	CodeNativeForeignKeyViolation = protocol.CodeNativeForeignKeyViolation
+	CodeNativeNotNullViolation    = protocol.CodeNativeNotNullViolation
+	CodeNativeCheckViolation      = protocol.CodeNativeCheckViolation
 )
 
 type TalonError = protocol.TalonError
