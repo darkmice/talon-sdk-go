@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -148,6 +149,9 @@ func (c *nativeConn) QueryContext(ctx context.Context, statement string, args []
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := checkUnsupportedLockClauses(statement); err != nil {
+		return nil, err
+	}
 	params, err := convertParams(args)
 	if err != nil {
 		return nil, err
@@ -166,16 +170,49 @@ func (c *nativeConn) QueryContext(ctx context.Context, statement string, args []
 }
 
 func (c *nativeConn) ExecContext(ctx context.Context, statement string, args []driver.NamedValue) (driver.Result, error) {
+	tokens := scanSQLTokens(statement)
+	if len(tokens) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("talon: empty SQL")
+	}
+	if op, savepointSQL, ok := normalizeSavepointSQL(tokens); ok {
+		if len(args) != 0 {
+			return nil, errors.New("talon: savepoint statements do not accept parameters")
+		}
+		if err := c.db.RequireCapability("native_sql_session"); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrTransactionsUnavailable, err)
+		}
+		execCtx := ctx
+		// ROLLBACK TO SAVEPOINT is transaction cleanup: dispatch even when the
+		// caller's context was cancelled so nested transactions unwind cleanly.
+		if op == "ROLLBACK TO SAVEPOINT" && ctx.Err() != nil {
+			execCtx = context.Background()
+		} else if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := c.db.ExecContext(execCtx, savepointSQL); err != nil {
+			mapped := mutationOutcomeError(op, err)
+			if talon.ErrorCodeOf(mapped) == talon.CodeResultIndeterminate {
+				_ = c.Close()
+			}
+			return nil, mapped
+		}
+		return nativeResult{}, nil
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	upper := strings.ToUpper(strings.TrimSpace(statement))
-	for _, prefix := range []string{"SELECT ", "SHOW ", "DESCRIBE ", "EXPLAIN ", "WITH ", "BEGIN", "COMMIT", "ROLLBACK"} {
-		if strings.HasPrefix(upper, prefix) {
-			return nil, errors.New("talon: query or transaction SQL cannot be sent through Exec")
-		}
+	firstVerb := ""
+	if tokens[0].kind == sqlTokenWord {
+		firstVerb = tokens[0].upper
 	}
-	if strings.Contains(upper, "RETURNING") {
+	switch firstVerb {
+	case "SELECT", "SHOW", "DESCRIBE", "EXPLAIN", "WITH", "BEGIN", "COMMIT", "ROLLBACK":
+		return nil, errors.New("talon: query or transaction SQL cannot be sent through Exec")
+	}
+	if hasKeywordToken(tokens, "RETURNING") {
 		return nil, errors.New("talon: use Query for SQL with RETURNING")
 	}
 	params, err := convertParams(args)
@@ -186,12 +223,18 @@ func (c *nativeConn) ExecContext(ctx context.Context, statement string, args []d
 	if mutation, ok := mutationKind(mutationSQL); ok {
 		resultSet, err := c.db.QueryResultContext(ctx, mutationSQL, params...)
 		if err != nil {
-			return nil, mutationOutcomeError(mutation, err)
+			mapped := mutationOutcomeError(mutation, err)
+			if talon.ErrorCodeOf(mapped) == talon.CodeResultIndeterminate {
+				_ = c.Close()
+			}
+			return nil, mapped
 		}
 		if resultSet.AffectedRows == nil {
+			_ = c.Close()
 			return nil, invalidMutationResult(mutation, "Core omitted affected rows")
 		}
 		if *resultSet.AffectedRows > math.MaxInt64 {
+			_ = c.Close()
 			return nil, invalidMutationResult(mutation, "affected row count exceeds database/sql range")
 		}
 		result := nativeResult{affected: int64(*resultSet.AffectedRows)}
@@ -201,19 +244,18 @@ func (c *nativeConn) ExecContext(ctx context.Context, statement string, args []d
 		}
 		return result, nil
 	}
-	if len(strings.Fields(statement)) == 0 {
-		return nil, errors.New("talon: empty SQL")
-	}
-	verb := strings.ToUpper(strings.Fields(statement)[0])
-	if verb != "CREATE" && verb != "ALTER" && verb != "DROP" && verb != "TRUNCATE" {
+	if firstVerb != "CREATE" && firstVerb != "ALTER" && firstVerb != "DROP" && firstVerb != "TRUNCATE" {
 		return nil, errors.New("talon: unsupported Exec statement shape")
 	}
-	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(statement), ";"))
-	if strings.Contains(trimmed, ";") {
+	if hasExtraStatementSemicolon(tokens) {
 		return nil, errors.New("talon: Exec accepts one statement at a time")
 	}
 	if _, err := c.db.QueryResultContext(ctx, statement, params...); err != nil {
-		return nil, mutationOutcomeError(verb, err)
+		mapped := mutationOutcomeError(firstVerb, err)
+		if talon.ErrorCodeOf(mapped) == talon.CodeResultIndeterminate {
+			_ = c.Close()
+		}
+		return nil, mapped
 	}
 	return nativeResult{}, nil
 }
@@ -233,19 +275,17 @@ func normalizeMutationSQL(statement string) string {
 // mutationKind rejects multi-statement and result-bearing Exec calls before
 // dispatch. Talon Core parses the accepted statement and owns write effects.
 func mutationKind(statement string) (string, bool) {
-	sql := strings.TrimSpace(statement)
-	sql = strings.TrimSpace(strings.TrimSuffix(sql, ";"))
-	if strings.Contains(sql, ";") || strings.Contains(strings.ToUpper(sql), "RETURNING") {
+	tokens := scanSQLTokens(statement)
+	if hasExtraStatementSemicolon(tokens) || hasKeywordToken(tokens, "RETURNING") {
 		return "", false
 	}
-	fields := strings.Fields(sql)
-	if len(fields) < 3 {
+	t := stripTrailingSemicolonTokens(tokens)
+	if len(t) < 3 || t[0].kind != sqlTokenWord {
 		return "", false
 	}
-	upper := strings.ToUpper(sql)
-	switch strings.ToUpper(fields[0]) {
+	switch t[0].upper {
 	case "INSERT":
-		if strings.Contains(upper, " ON DUPLICATE ") {
+		if hasKeywordSequence(t, "ON", "DUPLICATE") {
 			return "", false
 		}
 		return "INSERT", true
@@ -323,25 +363,93 @@ func convertParam(input interface{}) (talon.Value, error) {
 		return talon.IntegerValue(value), nil
 	case int:
 		return talon.IntegerValue(int64(value)), nil
+	case int32:
+		return talon.IntegerValue(int64(value)), nil
+	case int16:
+		return talon.IntegerValue(int64(value)), nil
+	case int8:
+		return talon.IntegerValue(int64(value)), nil
+	case uint64:
+		if value > math.MaxInt64 {
+			return talon.Value{}, fmt.Errorf("uint64 value %d exceeds Talon INTEGER range", value)
+		}
+		return talon.IntegerValue(int64(value)), nil
+	case uint:
+		if uint64(value) > math.MaxInt64 {
+			return talon.Value{}, fmt.Errorf("uint value %d exceeds Talon INTEGER range", value)
+		}
+		return talon.IntegerValue(int64(value)), nil
+	case uint32:
+		return talon.IntegerValue(int64(value)), nil
+	case uint16:
+		return talon.IntegerValue(int64(value)), nil
+	case uint8:
+		return talon.IntegerValue(int64(value)), nil
 	case bool:
 		return talon.BooleanValue(value), nil
 	case float64:
 		return talon.FloatValue(value)
+	case float32:
+		return talon.FloatValue(float64(value))
 	case string:
 		return talon.TextValue(value)
 	case []byte:
+		if value == nil {
+			return talon.NullValue(), nil
+		}
 		return talon.BlobValue(value), nil
+	case json.RawMessage:
+		if len(value) == 0 {
+			return talon.NullValue(), nil
+		}
+		return talon.JSONValue(value)
 	case time.Time:
 		return talon.TimestampValue(value.UnixMilli()), nil
 	case driver.Valuer:
+		if rv := reflect.ValueOf(value); rv.Kind() == reflect.Ptr && rv.IsNil() {
+			return talon.NullValue(), nil
+		}
 		converted, err := value.Value()
 		if err != nil {
 			return talon.Value{}, err
 		}
 		return convertParam(converted)
-	default:
-		return talon.Value{}, fmt.Errorf("Go type %T has no exact Talon SQL mapping", input)
 	}
+
+	rv := reflect.ValueOf(input)
+	if !rv.IsValid() {
+		return talon.NullValue(), nil
+	}
+	if rv.Kind() == reflect.Ptr {
+		if rv.IsNil() {
+			return talon.NullValue(), nil
+		}
+		return convertParam(rv.Elem().Interface())
+	}
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return talon.IntegerValue(rv.Int()), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		u := rv.Uint()
+		if u > math.MaxInt64 {
+			return talon.Value{}, fmt.Errorf("Go type %T value %d exceeds Talon INTEGER range", input, u)
+		}
+		return talon.IntegerValue(int64(u)), nil
+	case reflect.Bool:
+		return talon.BooleanValue(rv.Bool()), nil
+	case reflect.Float32, reflect.Float64:
+		return talon.FloatValue(rv.Float())
+	case reflect.String:
+		return talon.TextValue(rv.String())
+	case reflect.Slice:
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			if rv.IsNil() {
+				return talon.NullValue(), nil
+			}
+			return talon.BlobValue(rv.Bytes()), nil
+		}
+	}
+	return talon.Value{}, fmt.Errorf("Go type %T has no exact Talon SQL mapping", input)
 }
 
 type nativeRows struct {
@@ -352,6 +460,76 @@ type nativeRows struct {
 
 func (r *nativeRows) Columns() []string { return append([]string(nil), r.columns...) }
 func (r *nativeRows) Close() error      { r.values = nil; return nil }
+
+func (r *nativeRows) sampleKind(index int) (talon.ValueKind, bool) {
+	if index < 0 {
+		return talon.KindNull, false
+	}
+	for _, row := range r.values {
+		if index >= len(row) {
+			continue
+		}
+		if row[index].Kind() != talon.KindNull {
+			return row[index].Kind(), true
+		}
+	}
+	return talon.KindNull, false
+}
+
+func (r *nativeRows) ColumnTypeDatabaseTypeName(index int) string {
+	kind, ok := r.sampleKind(index)
+	if !ok {
+		return "TEXT"
+	}
+	switch kind {
+	case talon.KindInteger:
+		return "BIGINT"
+	case talon.KindFloat:
+		return "DOUBLE"
+	case talon.KindText:
+		return "TEXT"
+	case talon.KindBlob:
+		return "BLOB"
+	case talon.KindBoolean:
+		return "BOOLEAN"
+	case talon.KindJSON:
+		return "JSONB"
+	case talon.KindTimestamp:
+		return "TIMESTAMP"
+	case talon.KindDate:
+		return "DATE"
+	case talon.KindTime:
+		return "TIME"
+	case talon.KindDecimal:
+		return "DECIMAL"
+	default:
+		return "TEXT"
+	}
+}
+
+func (r *nativeRows) ColumnTypeScanType(index int) reflect.Type {
+	kind, ok := r.sampleKind(index)
+	if !ok {
+		return reflect.TypeOf(new(any)).Elem()
+	}
+	switch kind {
+	case talon.KindInteger:
+		return reflect.TypeOf(int64(0))
+	case talon.KindFloat:
+		return reflect.TypeOf(float64(0))
+	case talon.KindText, talon.KindDecimal, talon.KindTime:
+		return reflect.TypeOf("")
+	case talon.KindBlob, talon.KindJSON:
+		return reflect.TypeOf([]byte(nil))
+	case talon.KindBoolean:
+		return reflect.TypeOf(false)
+	case talon.KindTimestamp, talon.KindDate:
+		return reflect.TypeOf(time.Time{})
+	default:
+		return reflect.TypeOf("")
+	}
+}
+
 func (r *nativeRows) Next(dest []driver.Value) error {
 	if r.next >= len(r.values) {
 		return io.EOF
@@ -394,13 +572,13 @@ func sqlValue(value talon.Value) (driver.Value, error) {
 		return []byte(b), nil
 	case talon.KindTimestamp:
 		n, _ := value.Timestamp()
-		return n, nil
+		return time.UnixMilli(n).UTC(), nil
 	case talon.KindDate:
 		n, _ := value.Date()
-		return int64(n), nil
+		return time.Unix(int64(n)*86400, 0).UTC(), nil
 	case talon.KindTime:
 		n, _ := value.Time()
-		return n, nil
+		return formatTimeNanos(n), nil
 	case talon.KindDecimal:
 		coefficient, scale, _ := value.Decimal()
 		return decimalText(coefficient, scale), nil
@@ -415,6 +593,22 @@ func sqlValue(value talon.Value) (driver.Value, error) {
 	default:
 		return nil, fmt.Errorf("unsupported native value kind %d", value.Kind())
 	}
+}
+
+func formatTimeNanos(nanos int64) string {
+	if nanos < 0 {
+		nanos = 0
+	}
+	totalSeconds := nanos / int64(time.Second)
+	remNanos := nanos % int64(time.Second)
+	hours := totalSeconds / 3600
+	minutes := (totalSeconds % 3600) / 60
+	seconds := totalSeconds % 60
+	if remNanos == 0 {
+		return fmt.Sprintf("%02d:%02d:%02d", hours, minutes, seconds)
+	}
+	frac := strings.TrimRight(fmt.Sprintf("%09d", remNanos), "0")
+	return fmt.Sprintf("%02d:%02d:%02d.%s", hours, minutes, seconds, frac)
 }
 
 func decimalText(coefficient *big.Int, scale uint8) string {
