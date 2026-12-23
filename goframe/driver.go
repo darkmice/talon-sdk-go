@@ -5,16 +5,22 @@ package goframe
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	talon "github.com/darkmice/talon-sdk-go"
 	"github.com/gogf/gf/v2/database/gdb"
+	"github.com/gogf/gf/v2/os/gtime"
 )
 
 const DriverName = "talon"
@@ -60,12 +66,190 @@ func (d *Driver) SetMaxIdleConnCount(n int) {
 	d.Core.SetMaxIdleConnCount(n)
 }
 
+type activeTxLinkKey struct{}
+
+type sqlQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 func (d *Driver) GetChars() (string, string) { return "`", "`" }
+
+// Begin ensures the returned transaction's context carries the transaction
+// handle so metadata queries (Tables / TableFields) invoked through tx.Model
+// reuse the active transaction instead of contending on the single native slot.
+func (d *Driver) Begin(ctx context.Context) (gdb.TX, error) {
+	tx, err := d.Core.Begin(ctx)
+	if err != nil || tx == nil {
+		return tx, err
+	}
+	if txCtx := tx.GetCtx(); txCtx != nil && gdb.TXFromCtx(txCtx, d.GetGroup()) == nil {
+		tx = tx.Ctx(gdb.WithTX(txCtx, tx))
+	}
+	return tx, nil
+}
+
+// DoFilter rewrites MySQL-style `LIMIT offset, count` to standard
+// `LIMIT count OFFSET offset` for JOIN/CTE/window pagination and rejects
+// unsupported row-locking clauses instead of silently ignoring them.
+func (d *Driver) DoFilter(ctx context.Context, link gdb.Link, sql string, args []any) (string, []any, error) {
+	if err := checkUnsupportedLockClauses(sql); err != nil {
+		return "", nil, err
+	}
+	filtered := rewriteOffsetCommaLimit(sql)
+	return d.Core.DoFilter(ctx, link, filtered, args)
+}
+
+// CheckLocalTypeForField aligns Talon's 64-bit Integer and exact Decimal
+// metadata with GoFrame's local types and `gf gen dao` code generation.
+func (d *Driver) CheckLocalTypeForField(ctx context.Context, fieldType string, fieldValue any) (gdb.LocalType, error) {
+	lower := strings.ToLower(strings.TrimSpace(fieldType))
+	switch {
+	case lower == "integer" || strings.HasPrefix(lower, "bigint"):
+		return gdb.LocalTypeInt64, nil
+	case strings.HasPrefix(lower, "decimal"):
+		return gdb.LocalTypeString, nil
+	default:
+		return d.Core.CheckLocalTypeForField(ctx, fieldType, fieldValue)
+	}
+}
+
+// ConvertValueForField preserves typed talon.Value parameters and converts
+// Go values into Talon's strict native SQL types (JSONB, DATE, DECIMAL) when
+// table schema metadata is available.
+func (d *Driver) ConvertValueForField(ctx context.Context, fieldType string, fieldValue any) (any, error) {
+	if fieldValue == nil {
+		return nil, nil
+	}
+	if _, ok := fieldValue.(talon.Value); ok {
+		return fieldValue, nil
+	}
+	if rv := reflect.ValueOf(fieldValue); rv.Kind() == reflect.Ptr && rv.IsNil() {
+		return nil, nil
+	}
+	lower := strings.ToLower(strings.TrimSpace(fieldType))
+	switch {
+	case strings.Contains(lower, "json"):
+		return convertJSONFieldValue(fieldValue)
+	case lower == "date":
+		if tv, ok := extractTimeValue(fieldValue); ok {
+			if tv.IsZero() {
+				return nil, nil
+			}
+			days := floorDiv(tv.UTC().Unix(), 86400)
+			if days < math.MinInt32 || days > math.MaxInt32 {
+				return nil, fmt.Errorf("talon: date %v out of range", tv)
+			}
+			return talon.DateValue(int32(days)), nil
+		}
+	case strings.HasPrefix(lower, "decimal"):
+		if s, ok := fieldValue.(string); ok {
+			if strings.TrimSpace(s) == "" {
+				return nil, nil
+			}
+			return parseExactDecimal(s)
+		}
+	}
+	return d.Core.ConvertValueForField(ctx, fieldType, fieldValue)
+}
+
+func convertJSONFieldValue(fieldValue any) (any, error) {
+	switch v := fieldValue.(type) {
+	case json.RawMessage:
+		if len(v) == 0 {
+			return nil, nil
+		}
+		return talon.JSONValue(v)
+	case []byte:
+		if len(v) == 0 {
+			return nil, nil
+		}
+		return talon.JSONValue(v)
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return nil, nil
+		}
+		return talon.JSONValue([]byte(v))
+	default:
+		b, err := json.Marshal(fieldValue)
+		if err != nil {
+			return nil, err
+		}
+		return talon.JSONValue(b)
+	}
+}
+
+func extractTimeValue(v any) (time.Time, bool) {
+	switch t := v.(type) {
+	case time.Time:
+		return t, true
+	case *time.Time:
+		if t == nil {
+			return time.Time{}, true
+		}
+		return *t, true
+	case gtime.Time:
+		return t.Time, true
+	case *gtime.Time:
+		if t == nil {
+			return time.Time{}, true
+		}
+		return t.Time, true
+	default:
+		return time.Time{}, false
+	}
+}
+
+func floorDiv(a, b int64) int64 {
+	q := a / b
+	r := a % b
+	if r < 0 {
+		q--
+	}
+	return q
+}
+
+func parseExactDecimal(literal string) (talon.Value, error) {
+	s := strings.TrimSpace(literal)
+	if s == "" {
+		return talon.Value{}, errors.New("talon: empty decimal literal")
+	}
+	neg := false
+	if s[0] == '-' {
+		neg = true
+		s = s[1:]
+	} else if s[0] == '+' {
+		s = s[1:]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) > 2 || len(parts[0]) == 0 {
+		return talon.Value{}, fmt.Errorf("talon: invalid decimal %q", literal)
+	}
+	scale := 0
+	digits := parts[0]
+	if len(parts) == 2 {
+		scale = len(parts[1])
+		digits += parts[1]
+	}
+	if scale > 38 {
+		return talon.Value{}, fmt.Errorf("talon: decimal scale out of range in %q", literal)
+	}
+	coeff, ok := new(big.Int).SetString(digits, 10)
+	if !ok {
+		return talon.Value{}, fmt.Errorf("talon: invalid decimal %q", literal)
+	}
+	if neg {
+		coeff.Neg(coeff)
+	}
+	return talon.DecimalValue(coeff, uint8(scale))
+}
 
 // DoInsert supplies Talon's explicit conflict target for GoFrame Save.
 func (d *Driver) DoInsert(ctx context.Context, link gdb.Link, table string, list gdb.List, option gdb.DoInsertOption) (sql.Result, error) {
+	if link != nil && link.IsTransaction() {
+		ctx = context.WithValue(ctx, activeTxLinkKey{}, link)
+	}
 	if option.InsertOption == gdb.InsertOptionSave && len(option.OnConflict) == 0 {
-		fields, err := d.TableFields(ctx, table)
+		fields, err := d.tableFields(ctx, link, table)
 		if err != nil {
 			return nil, err
 		}
@@ -111,11 +295,19 @@ func (d *Driver) FormatUpsert(columns []string, _ gdb.List, option gdb.DoInsertO
 		}
 		sort.Strings(keys)
 		for _, target := range keys {
-			source := fmt.Sprint(option.OnDuplicateMap[target])
-			if !identifier.MatchString(target) || !identifier.MatchString(source) {
-				return "", errors.New("talon: OnDuplicate map requires column names; use Raw with Talon SQL for expressions")
+			if !identifier.MatchString(target) {
+				return "", fmt.Errorf("talon: invalid column identifier %q", target)
 			}
-			assignments = append(assignments, "`"+target+"`=EXCLUDED.`"+source+"`")
+			switch expr := option.OnDuplicateMap[target].(type) {
+			case gdb.Raw:
+				assignments = append(assignments, "`"+target+"`="+string(expr))
+			default:
+				source := fmt.Sprint(expr)
+				if !identifier.MatchString(source) {
+					return "", errors.New("talon: OnDuplicate map requires column names; use Raw with Talon SQL for expressions")
+				}
+				assignments = append(assignments, "`"+target+"`=EXCLUDED.`"+source+"`")
+			}
 		}
 	} else {
 		for _, column := range columns {
@@ -189,14 +381,14 @@ func (d *Driver) Open(node *gdb.ConfigNode) (*sql.DB, error) {
 // Tables and TableFields read Talon's native schema commands, not a server
 // catalog. Native SQL has no named-schema selector.
 func (d *Driver) Tables(ctx context.Context, schema ...string) ([]string, error) {
-	if err := checkSchema(schema); err != nil {
+	if err := d.checkSchema(schema); err != nil {
 		return nil, err
 	}
-	db, err := d.Master()
+	querier, err := d.catalogQuerier(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx, "SHOW TABLES")
+	rows, err := querier.QueryContext(ctx, "SHOW TABLES")
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +405,11 @@ func (d *Driver) Tables(ctx context.Context, schema ...string) ([]string, error)
 }
 
 func (d *Driver) TableFields(ctx context.Context, table string, schema ...string) (map[string]*gdb.TableField, error) {
-	if err := checkSchema(schema); err != nil {
+	return d.tableFields(ctx, nil, table, schema...)
+}
+
+func (d *Driver) tableFields(ctx context.Context, link gdb.Link, table string, schema ...string) (map[string]*gdb.TableField, error) {
+	if err := d.checkSchema(schema); err != nil {
 		return nil, err
 	}
 	// GoFrame passes its own quoted table name to DoInsert when Model.Save
@@ -225,11 +421,11 @@ func (d *Driver) TableFields(ctx context.Context, table string, schema ...string
 	if !identifier.MatchString(table) {
 		return nil, fmt.Errorf("talon: invalid table identifier %q", table)
 	}
-	db, err := d.Master()
+	querier, err := d.catalogQuerier(ctx, link)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx, "DESCRIBE `"+table+"`")
+	rows, err := querier.QueryContext(ctx, "DESCRIBE `"+table+"`")
 	if err != nil {
 		return nil, err
 	}
@@ -258,9 +454,32 @@ func (d *Driver) TableFields(ctx context.Context, table string, schema ...string
 	return fields, rows.Err()
 }
 
-func checkSchema(schema []string) error {
+func (d *Driver) catalogQuerier(ctx context.Context, link gdb.Link) (sqlQuerier, error) {
+	if link != nil && link.IsTransaction() {
+		return link, nil
+	}
+	if ctx != nil {
+		if ctxLink, ok := ctx.Value(activeTxLinkKey{}).(gdb.Link); ok && ctxLink != nil && ctxLink.IsTransaction() {
+			return ctxLink, nil
+		}
+		if d.Core != nil {
+			if tx := gdb.TXFromCtx(ctx, d.GetGroup()); tx != nil && tx.GetSqlTX() != nil {
+				return tx.GetSqlTX(), nil
+			}
+		}
+	}
+	return d.Master()
+}
+
+func (d *Driver) checkSchema(schema []string) error {
+	defaultName := ""
+	if d != nil && d.Core != nil {
+		if cfg := d.GetConfig(); cfg != nil {
+			defaultName = cfg.Name
+		}
+	}
 	for _, name := range schema {
-		if name != "" {
+		if name != "" && name != defaultName {
 			return errors.New("talon: named schemas are unsupported")
 		}
 	}
