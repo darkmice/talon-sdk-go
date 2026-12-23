@@ -113,7 +113,7 @@ func scanSQLTokens(statement string) []sqlToken {
 			i++
 			for i < n {
 				ch := statement[i]
-				if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' {
+				if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '$' {
 					i++
 					continue
 				}
@@ -296,8 +296,10 @@ func checkUnsupportedLockClauses(statement string) error {
 	tokens := scanSQLTokens(statement)
 	if hasKeywordSequence(tokens, "FOR", "UPDATE") ||
 		hasKeywordSequence(tokens, "FOR", "SHARE") ||
+		hasKeywordSequence(tokens, "FOR", "NO", "KEY", "UPDATE") ||
+		hasKeywordSequence(tokens, "FOR", "KEY", "SHARE") ||
 		hasKeywordSequence(tokens, "LOCK", "IN", "SHARE", "MODE") {
-		return errors.New("talon: row locking clauses (FOR UPDATE / FOR SHARE / LOCK IN SHARE MODE) are unsupported")
+		return errors.New("talon: row locking clauses (FOR UPDATE / FOR SHARE / FOR NO KEY UPDATE / FOR KEY SHARE / LOCK IN SHARE MODE) are unsupported")
 	}
 	return nil
 }

@@ -149,6 +149,9 @@ func (c *nativeConn) QueryContext(ctx context.Context, statement string, args []
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := checkUnsupportedLockClauses(statement); err != nil {
+		return nil, err
+	}
 	params, err := convertParams(args)
 	if err != nil {
 		return nil, err
@@ -167,11 +170,11 @@ func (c *nativeConn) QueryContext(ctx context.Context, statement string, args []
 }
 
 func (c *nativeConn) ExecContext(ctx context.Context, statement string, args []driver.NamedValue) (driver.Result, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	tokens := scanSQLTokens(statement)
 	if len(tokens) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return nil, errors.New("talon: empty SQL")
 	}
 	if op, savepointSQL, ok := normalizeSavepointSQL(tokens); ok {
@@ -181,10 +184,25 @@ func (c *nativeConn) ExecContext(ctx context.Context, statement string, args []d
 		if err := c.db.RequireCapability("native_sql_session"); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrTransactionsUnavailable, err)
 		}
-		if err := c.db.ExecContext(ctx, savepointSQL); err != nil {
-			return nil, mutationOutcomeError(op, err)
+		execCtx := ctx
+		// ROLLBACK TO SAVEPOINT is transaction cleanup: dispatch even when the
+		// caller's context was cancelled so nested transactions unwind cleanly.
+		if op == "ROLLBACK TO SAVEPOINT" && ctx.Err() != nil {
+			execCtx = context.Background()
+		} else if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := c.db.ExecContext(execCtx, savepointSQL); err != nil {
+			mapped := mutationOutcomeError(op, err)
+			if talon.ErrorCodeOf(mapped) == talon.CodeResultIndeterminate {
+				_ = c.Close()
+			}
+			return nil, mapped
 		}
 		return nativeResult{}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	firstVerb := ""
 	if tokens[0].kind == sqlTokenWord {
@@ -205,12 +223,18 @@ func (c *nativeConn) ExecContext(ctx context.Context, statement string, args []d
 	if mutation, ok := mutationKind(mutationSQL); ok {
 		resultSet, err := c.db.QueryResultContext(ctx, mutationSQL, params...)
 		if err != nil {
-			return nil, mutationOutcomeError(mutation, err)
+			mapped := mutationOutcomeError(mutation, err)
+			if talon.ErrorCodeOf(mapped) == talon.CodeResultIndeterminate {
+				_ = c.Close()
+			}
+			return nil, mapped
 		}
 		if resultSet.AffectedRows == nil {
+			_ = c.Close()
 			return nil, invalidMutationResult(mutation, "Core omitted affected rows")
 		}
 		if *resultSet.AffectedRows > math.MaxInt64 {
+			_ = c.Close()
 			return nil, invalidMutationResult(mutation, "affected row count exceeds database/sql range")
 		}
 		result := nativeResult{affected: int64(*resultSet.AffectedRows)}
@@ -227,7 +251,11 @@ func (c *nativeConn) ExecContext(ctx context.Context, statement string, args []d
 		return nil, errors.New("talon: Exec accepts one statement at a time")
 	}
 	if _, err := c.db.QueryResultContext(ctx, statement, params...); err != nil {
-		return nil, mutationOutcomeError(firstVerb, err)
+		mapped := mutationOutcomeError(firstVerb, err)
+		if talon.ErrorCodeOf(mapped) == talon.CodeResultIndeterminate {
+			_ = c.Close()
+		}
+		return nil, mapped
 	}
 	return nativeResult{}, nil
 }
@@ -434,6 +462,9 @@ func (r *nativeRows) Columns() []string { return append([]string(nil), r.columns
 func (r *nativeRows) Close() error      { r.values = nil; return nil }
 
 func (r *nativeRows) sampleKind(index int) (talon.ValueKind, bool) {
+	if index < 0 {
+		return talon.KindNull, false
+	}
 	for _, row := range r.values {
 		if index >= len(row) {
 			continue

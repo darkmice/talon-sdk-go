@@ -119,23 +119,35 @@ func TestEmbeddedGoFrameProductionGaps(t *testing.T) {
 					t.Fatalf("audit row=%v err=%v", row, err)
 				}
 
-				// Verify db.Begin + tx.Model on another cold table also works without deadlock/busy.
+				// Verify db.BeginWithOptions + tx.Model("cold").Ctx(plainCtx).Save/Update
+				// does NOT deadlock on pool=1 or return busy on pool=4.
 				if _, err := db.Exec(ctx, "CREATE TABLE cold_begin (id BIGINT PRIMARY KEY, val TEXT)"); err != nil {
 					t.Fatal(err)
 				}
-				tx, err := db.Begin(ctx)
+				tx, err := db.BeginWithOptions(ctx, gdb.DefaultTxOptions())
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := tx.Model("cold_begin").Save(struct {
+				plainCtx := context.Background()
+				if _, err := tx.Model("cold_begin").Ctx(plainCtx).Save(struct {
 					Id  uint64 `orm:"id"`
 					Val string `orm:"val"`
-				}{Id: 1, Val: "via-begin"}); err != nil {
+				}{Id: 1, Val: "via-begin-opts"}); err != nil {
 					_ = tx.Rollback()
-					t.Fatalf("tx.Model Save on cold table failed: %v", err)
+					t.Fatalf("tx.Model.Ctx(plainCtx).Save on cold table failed: %v", err)
+				}
+				if _, err := tx.Model("cold_begin").Ctx(plainCtx).Where("id", 1).Data(struct {
+					Val string `orm:"val"`
+				}{Val: "updated-in-tx"}).Update(); err != nil {
+					_ = tx.Rollback()
+					t.Fatalf("tx.Model.Ctx(plainCtx).Update on cold table failed: %v", err)
 				}
 				if err := tx.Commit(); err != nil {
 					t.Fatal(err)
+				}
+				beginRow, err := db.Model("cold_begin").Ctx(ctx).Where("id", 1).One()
+				if err != nil || beginRow["val"].String() != "updated-in-tx" {
+					t.Fatalf("cold_begin row=%v err=%v", beginRow, err)
 				}
 
 				// Verify GetSchema() works with TableFields.
@@ -299,6 +311,15 @@ func TestEmbeddedGoFrameProductionGaps(t *testing.T) {
 		}
 		if !strings.Contains(ledger.Payload, `"provider"`) {
 			t.Fatalf("payload=%q", ledger.Payload)
+		}
+
+		// Verify json.RawMessage passed directly to db.Exec (not expanded as byte slice!).
+		if _, err := db.Exec(ctx, "UPDATE gf_typed_ledger SET payload = ? WHERE id = ?", json.RawMessage(`{"updated":true}`), 1); err != nil {
+			t.Fatalf("db.Exec with json.RawMessage failed: %v", err)
+		}
+		updatedLedger, err := db.Model("gf_typed_ledger").Ctx(ctx).Where("id", 1).One()
+		if err != nil || !strings.Contains(updatedLedger["payload"].String(), `"updated"`) {
+			t.Fatalf("updatedLedger=%v err=%v", updatedLedger, err)
 		}
 	})
 }

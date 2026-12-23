@@ -2,6 +2,7 @@ package goframe
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
@@ -248,5 +249,216 @@ func TestSavepointCapabilityCheckPreservesErrorChain(t *testing.T) {
 	_, err := conn.ExecContext(context.Background(), "SAVEPOINT sp1", nil)
 	if !errors.Is(err, ErrTransactionsUnavailable) || !errors.Is(err, cause) {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestRollbackToSavepointDispatchesOnCancelledContextAndClosesOnIndeterminate(t *testing.T) {
+	fake := new(fakeNative)
+	conn := &nativeConn{db: fake}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := conn.ExecContext(cancelled, "ROLLBACK TO SAVEPOINT `sp_cancel`", nil); err != nil {
+		t.Fatalf("cancelled ROLLBACK TO SAVEPOINT failed: %v", err)
+	}
+	if len(fake.execCalls) != 1 || fake.execCalls[0] != "ROLLBACK TO SAVEPOINT sp_cancel" {
+		t.Fatalf("execCalls=%v", fake.execCalls)
+	}
+	// Non-cleanup SAVEPOINT must still honor cancelled context.
+	if _, err := conn.ExecContext(cancelled, "SAVEPOINT sp2", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled SAVEPOINT err=%v, want context.Canceled", err)
+	}
+	// Protocol violation during savepoint marks session invalid/closed.
+	fake.execError = &talon.TalonError{Code: talon.CodeProtocolViolation}
+	_, err := conn.ExecContext(context.Background(), "RELEASE SAVEPOINT sp1", nil)
+	if talon.ErrorCodeOf(err) != talon.CodeResultIndeterminate {
+		t.Fatalf("err=%v", err)
+	}
+	if conn.IsValid() || fake.closed == 0 {
+		t.Fatalf("conn not invalidated after indeterminate savepoint outcome")
+	}
+}
+
+func TestConvertValueForFieldEdgeCases(t *testing.T) {
+	db, err := gdb.New(gdb.ConfigNode{Type: DriverName, Name: "/tmp/talon-goframe-cvf-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Driver{Core: db.GetCore()}
+	ctx := context.Background()
+
+	// gdb.Raw and gdb.Counter must pass through untouched even on JSONB/DECIMAL columns.
+	rawNull, err := d.ConvertValueForField(ctx, "Jsonb", gdb.Raw("NULL"))
+	if err != nil || rawNull != gdb.Raw("NULL") {
+		t.Fatalf("rawNull=%#v err=%v", rawNull, err)
+	}
+	counter := gdb.Counter{Field: "attempts", Value: 1}
+	gotCounter, err := d.ConvertValueForField(ctx, "Decimal { precision: 18, scale: 2 }", counter)
+	if err != nil || gotCounter != counter {
+		t.Fatalf("counter=%#v err=%v", gotCounter, err)
+	}
+
+	// sql.NullString unwraps properly on JSONB (NULL vs valid JSON).
+	nullJSON, err := d.ConvertValueForField(ctx, "Jsonb", sql.NullString{Valid: false})
+	if err != nil || nullJSON != nil {
+		t.Fatalf("nullJSON=%#v err=%v", nullJSON, err)
+	}
+	validJSON, err := d.ConvertValueForField(ctx, "Jsonb", sql.NullString{String: `{"ok":true}`, Valid: true})
+	if err != nil {
+		t.Fatalf("validJSON err=%v", err)
+	}
+	if tv, ok := validJSON.(talon.Value); !ok || tv.Kind() != talon.KindJSON {
+		t.Fatalf("validJSON=%#v", validJSON)
+	}
+
+	// Non-UTC midnight DATE must preserve calendar date (2026-12-24 +0800 -> 2026-12-24, not 2026-12-23).
+	cst := time.FixedZone("CST", 8*3600)
+	localDate := time.Date(2026, 12, 24, 0, 0, 0, 0, cst)
+	gotDate, err := d.ConvertValueForField(ctx, "Date", localDate)
+	if err != nil {
+		t.Fatalf("localDate err=%v", err)
+	}
+	tv, ok := gotDate.(talon.Value)
+	if !ok || tv.Kind() != talon.KindDate {
+		t.Fatalf("gotDate=%#v", gotDate)
+	}
+	days, _ := tv.Date()
+	wantDays := int32(time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC).Unix() / 86400)
+	if days != wantDays {
+		t.Fatalf("date days=%d, want %d (timezone shift bug)", days, wantDays)
+	}
+
+	// Strict decimal parser rejects double-sign / trailing-dot / non-digit inputs.
+	for _, bad := range []string{"--12", "-+12", "12.", ".5", "12.3a", "12.3.4"} {
+		if _, err := parseExactDecimal(bad); err == nil {
+			t.Fatalf("invalid decimal %q was accepted", bad)
+		}
+	}
+
+	// Non-nil *string / *[]byte / whitespace bytes on JSONB must NOT double-encode or base64-encode.
+	rawStr := `{"a":1}`
+	gotPtrStr, err := d.ConvertValueForField(ctx, "Jsonb", &rawStr)
+	if err != nil {
+		t.Fatalf("*string JSONB err=%v", err)
+	}
+	if tv, ok := gotPtrStr.(talon.Value); !ok || tv.Kind() != talon.KindJSON {
+		t.Fatalf("*string JSONB=%#v", gotPtrStr)
+	} else if jb, _ := tv.JSON(); string(jb) != `{"a":1}` {
+		t.Fatalf("*string JSONB corrupted to %s", jb)
+	}
+
+	rawBytes := []byte(`{"b":2}`)
+	gotPtrBytes, err := d.ConvertValueForField(ctx, "Jsonb", &rawBytes)
+	if err != nil {
+		t.Fatalf("*[]byte JSONB err=%v", err)
+	}
+	if tv, ok := gotPtrBytes.(talon.Value); !ok || tv.Kind() != talon.KindJSON {
+		t.Fatalf("*[]byte JSONB=%#v", gotPtrBytes)
+	} else if jb, _ := tv.JSON(); string(jb) != `{"b":2}` {
+		t.Fatalf("*[]byte JSONB corrupted to %s", jb)
+	}
+
+	if ws, err := d.ConvertValueForField(ctx, "Jsonb", json.RawMessage("   ")); err != nil || ws != nil {
+		t.Fatalf("whitespace json.RawMessage=%#v err=%v", ws, err)
+	}
+
+	// Non-nil *string and named string alias on DECIMAL produce exact DecimalValue.
+	type moneyStr string
+	decPtr := "99.95"
+	for _, in := range []any{&decPtr, moneyStr("99.95")} {
+		gotDec, err := d.ConvertValueForField(ctx, "Decimal { precision: 18, scale: 2 }", in)
+		if err != nil {
+			t.Fatalf("decimal %T err=%v", in, err)
+		}
+		if tv, ok := gotDec.(talon.Value); !ok || tv.Kind() != talon.KindDecimal {
+			t.Fatalf("decimal %T=%#v", in, gotDec)
+		}
+	}
+
+	// Zero *time.Time converts to nil (NULL) consistently across TIMESTAMP/DATE/TIME.
+	zeroTime := time.Time{}
+	if gotZero, err := d.ConvertValueForField(ctx, "Timestamp", &zeroTime); err != nil || gotZero != nil {
+		t.Fatalf("zero *time.Time=%#v err=%v", gotZero, err)
+	}
+
+	// TIME column converts time.Time to talon.TimeValue and preserves sub-second in ConvertValueForLocal.
+	tm := time.Date(2026, 12, 23, 15, 4, 5, 500_000_000, time.UTC)
+	gotTm, err := d.ConvertValueForField(ctx, "Time", tm)
+	if err != nil {
+		t.Fatalf("TIME ConvertValueForField err=%v", err)
+	}
+	if tv, ok := gotTm.(talon.Value); !ok || tv.Kind() != talon.KindTime {
+		t.Fatalf("TIME=%#v", gotTm)
+	}
+	localTm, err := d.ConvertValueForLocal(ctx, "Time", "15:04:05.5")
+	if err != nil || localTm != "15:04:05.5" {
+		t.Fatalf("TIME ConvertValueForLocal=%#v err=%v", localTm, err)
+	}
+}
+
+func TestRound2HardeningLockClausesUpsertAndConnInvalidation(t *testing.T) {
+	// Extended row lock clauses rejected both in DoFilter and nativeConn.QueryContext.
+	fake := new(fakeNative)
+	conn := &nativeConn{db: fake}
+	for _, stmt := range []string{
+		"SELECT id FROM users FOR NO KEY UPDATE",
+		"SELECT id FROM users FOR KEY SHARE",
+		"SELECT id FROM users FOR UPDATE",
+	} {
+		if _, err := conn.QueryContext(context.Background(), stmt, nil); err == nil {
+			t.Fatalf("QueryContext accepted unsupported lock clause %q", stmt)
+		}
+	}
+
+	// DML/DDL CodeResultIndeterminate must invalidate/close the native connection.
+	dmlFake := &fakeNative{result: talon.SQLResult{}} // missing AffectedRows -> CodeResultIndeterminate
+	dmlConn := &nativeConn{db: dmlFake}
+	_, err := dmlConn.ExecContext(context.Background(), "UPDATE items SET x = 1 WHERE id = 1", nil)
+	if talon.ErrorCodeOf(err) != talon.CodeResultIndeterminate || dmlConn.IsValid() || dmlFake.closed == 0 {
+		t.Fatalf("DML indeterminate did not invalidate conn: err=%v valid=%v closed=%d", err, dmlConn.IsValid(), dmlFake.closed)
+	}
+	ddlFake := &fakeNative{queryError: &talon.TalonError{Code: talon.CodeProtocolViolation}}
+	ddlConn := &nativeConn{db: ddlFake}
+	_, err = ddlConn.ExecContext(context.Background(), "CREATE TABLE x (id INT PRIMARY KEY)", nil)
+	if talon.ErrorCodeOf(err) != talon.CodeResultIndeterminate || ddlConn.IsValid() || ddlFake.closed == 0 {
+		t.Fatalf("DDL indeterminate did not invalidate conn: err=%v valid=%v closed=%d", err, ddlConn.IsValid(), ddlFake.closed)
+	}
+
+	// FormatUpsert supports *gdb.Raw and gdb.Counter / *gdb.Counter.
+	db, err := gdb.New(gdb.ConfigNode{Type: DriverName, Name: "/tmp/talon-goframe-r2-upsert"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Driver{Core: db.GetCore()}
+	rawNull := gdb.Raw("NULL")
+	dec := &gdb.Counter{Field: "quota", Value: -2}
+	upsert, err := d.FormatUpsert([]string{"id", "revoked_at", "attempts", "quota"}, nil, gdb.DoInsertOption{
+		InsertOption: gdb.InsertOptionSave,
+		OnConflict:   []string{"id"},
+		OnDuplicateMap: map[string]any{
+			"revoked_at": &rawNull,
+			"attempts":   gdb.Counter{Field: "attempts", Value: 1},
+			"quota":      dec,
+		},
+	})
+	want := "ON CONFLICT (`id`) DO UPDATE SET `attempts`=`attempts`+1,`quota`=`quota`-2,`revoked_at`=NULL"
+	if err != nil || upsert != want {
+		t.Fatalf("upsert=%q err=%v, want %q", upsert, err, want)
+	}
+
+	// normalizeQueryArgs protects json.RawMessage and named []byte aliases from GoFrame slice expansion.
+	type customBlob []byte
+	norm, err := normalizeQueryArgs([]any{json.RawMessage(`{"x":1}`), json.RawMessage{}, customBlob("abc")})
+	if err != nil || len(norm) != 3 {
+		t.Fatalf("norm=%#v err=%v", norm, err)
+	}
+	if tv, ok := norm[0].(talon.Value); !ok || tv.Kind() != talon.KindJSON {
+		t.Fatalf("arg0=%#v", norm[0])
+	}
+	if norm[1] != nil {
+		t.Fatalf("empty json.RawMessage arg1=%#v, want nil", norm[1])
+	}
+	if b, ok := norm[2].([]byte); !ok || string(b) != "abc" {
+		t.Fatalf("customBlob arg2=%#v", norm[2])
 	}
 }
