@@ -562,7 +562,9 @@ func validateNativeManifest(manifest nativeManifest, manifestName string, platfo
 	if !supportedNativeSymbolSet(manifest.ABI.RequiredSymbols) {
 		return fmt.Errorf("Core ABI required symbol set does not match this SDK")
 	}
-	if manifest.Build.Target != platform.Target || manifest.Build.Runner != platform.Runner || manifest.Build.Source == "" || manifest.Build.WorkflowRunID == "" || manifest.Build.Rustc == "" || manifest.Build.Cargo == "" || manifest.Build.Reproducibility == "" || !sameStrings(manifest.Build.Command, []string{"build", "--locked", "--release", "--lib"}) {
+	validBuildCommand := sameStrings(manifest.Build.Command, []string{"build", "--locked", "--release", "--lib"}) ||
+		sameStrings(manifest.Build.Command, []string{"build", "--locked", "--release", "--manifest-path", "crates/talon-ffi/Cargo.toml", "--target-dir", "target"})
+	if manifest.Build.Target != platform.Target || manifest.Build.Runner != platform.Runner || manifest.Build.Source == "" || manifest.Build.WorkflowRunID == "" || manifest.Build.Rustc == "" || manifest.Build.Cargo == "" || manifest.Build.Reproducibility == "" || !validBuildCommand {
 		return fmt.Errorf("native build identity does not match platform contract")
 	}
 	runtimeOnly := manifest.Artifact.Kind == "talon-core-native-runtime"
